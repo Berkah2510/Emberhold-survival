@@ -1,124 +1,72 @@
-// The game's rules and state, with no drawing and no browser in it: the player's paddle, the
-// pool of falling blocks and coins, spawning, collisions, score, lives and level. step() advances
-// one fixed step and returns what happened as bit flags, so the caller can react without the
-// world knowing about screens or sound. Nothing here allocates after createWorld returns.
-import { BLOCK, COIN, FIELD, LEVEL, LIVES, PLAYER, POOL_SIZE } from './config.js';
+// Seeded world generation: trees, rocks, berry bushes, campfire site; resource respawn.
+import { WORLD, WORLD_GEN, GATHER_CFG } from './config.js';
 
-export const KIND_BLOCK = 0;
-export const KIND_COIN = 1;
+function randRange(rng, a, b) { return a + rng() * (b - a); }
 
-export const EVENT_HIT = 1;
-export const EVENT_COIN = 2;
-export const EVENT_OVER = 4;
+export function createWorld(rng) {
+  const trees = [];
+  const rocks = [];
+  const bushes = [];
+  const built = [];
+  const yieldPops = [];
 
-function overlaps(a, b) {
-  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+  function far(x, y, minDist, arr) {
+    for (const o of arr) {
+      const dx = o.x - x, dy = o.y - y;
+      if (dx * dx + dy * dy < minDist * minDist) return false;
+    }
+    return true;
+  }
+
+  let tries = 0;
+  while (trees.length < WORLD_GEN.treeCount && tries < 3000) {
+    tries++;
+    const x = randRange(rng, 80, WORLD.width - 80);
+    const y = randRange(rng, 80, WORLD.height - 80);
+    if (Math.hypot(x - WORLD.campX, y - WORLD.campY) < 140) continue;
+    if (!far(x, y, 70, trees)) continue;
+    trees.push({ x, y, hp: GATHER_CFG.treeHp, maxHp: GATHER_CFG.treeHp, alive: true, respawn: 0 });
+  }
+  tries = 0;
+  while (rocks.length < WORLD_GEN.rockCount && tries < 3000) {
+    tries++;
+    const x = randRange(rng, 60, WORLD.width - 60);
+    const y = randRange(rng, 60, WORLD.height - 60);
+    if (Math.hypot(x - WORLD.campX, y - WORLD.campY) < 120) continue;
+    if (!far(x, y, 60, trees) || !far(x, y, 55, rocks)) continue;
+    rocks.push({ x, y, hp: GATHER_CFG.rockHp, maxHp: GATHER_CFG.rockHp, alive: true, respawn: 0 });
+  }
+  tries = 0;
+  while (bushes.length < WORLD_GEN.bushCount && tries < 3000) {
+    tries++;
+    const x = randRange(rng, 70, WORLD.width - 70);
+    const y = randRange(rng, 70, WORLD.height - 70);
+    if (Math.hypot(x - WORLD.campX, y - WORLD.campY) < 100) continue;
+    if (!far(x, y, 50, trees) || !far(x, y, 50, rocks) || !far(x, y, 45, bushes)) continue;
+    bushes.push({ x, y, alive: true, respawn: 0 });
+  }
+
+  return { trees, rocks, bushes, built, yieldPops };
 }
 
-export function createWorld(random) {
-  const player = { x: 0, y: FIELD.groundY - PLAYER.height, width: PLAYER.width, height: PLAYER.height, invulnerable: 0 };
-  const items = [];
-  for (let index = 0; index < POOL_SIZE; index += 1) {
-    items.push({ active: false, kind: KIND_BLOCK, x: 0, y: 0, width: 0, height: 0, speed: 0 });
+export function addYieldPop(world, text, x, y) {
+  world.yieldPops.push({ text, x, y, life: 0.9, vy: -30 });
+}
+
+export function updateWorldRespawns(world, dt) {
+  for (const t of world.trees) {
+    if (!t.alive) { t.respawn -= dt; if (t.respawn <= 0) { t.alive = true; t.hp = t.maxHp; } }
   }
-  const state = { player, items, score: 0, lives: LIVES, level: 1, elapsed: 0, blockTimer: 0, coinTimer: 0 };
-
-  function reset() {
-    player.x = (FIELD.width - player.width) / 2;
-    player.invulnerable = 0;
-    for (const item of items) item.active = false;
-    state.score = 0;
-    state.lives = LIVES;
-    state.level = 1;
-    state.elapsed = 0;
-    state.blockTimer = BLOCK.interval;
-    state.coinTimer = COIN.interval;
+  for (const r of world.rocks) {
+    if (!r.alive) { r.respawn -= dt; if (r.respawn <= 0) { r.alive = true; r.hp = r.maxHp; } }
   }
-
-  function freeItem() {
-    for (let index = 0; index < items.length; index += 1) if (!items[index].active) return items[index];
-    return null;
+  for (const b of world.bushes) {
+    if (!b.alive) { b.respawn -= dt; if (b.respawn <= 0) b.alive = true; }
   }
-
-  function spawnBlock() {
-    const item = freeItem();
-    if (item === null) return;
-    item.active = true;
-    item.kind = KIND_BLOCK;
-    item.width = BLOCK.minWidth + random() * (BLOCK.maxWidth - BLOCK.minWidth);
-    item.height = BLOCK.height;
-    item.x = random() * (FIELD.width - item.width);
-    item.y = -item.height;
-    item.speed = BLOCK.speed + BLOCK.speedPerLevel * (state.level - 1) + random() * BLOCK.speedJitter;
+  for (let i = world.yieldPops.length - 1; i >= 0; i--) {
+    const p = world.yieldPops[i];
+    p.life -= dt;
+    p.y += p.vy * dt;
+    if (p.life <= 0) world.yieldPops.splice(i, 1);
   }
-
-  function spawnCoin() {
-    const item = freeItem();
-    if (item === null) return;
-    item.active = true;
-    item.kind = KIND_COIN;
-    item.width = COIN.size;
-    item.height = COIN.size;
-    item.x = random() * (FIELD.width - item.width);
-    item.y = -item.height;
-    item.speed = COIN.speed + COIN.speedPerLevel * (state.level - 1);
-  }
-
-  function blockInterval() {
-    return Math.max(BLOCK.minInterval, BLOCK.interval * BLOCK.intervalScale ** (state.level - 1));
-  }
-
-  /**
-   * One fixed step. `direction` is -1, 0 or 1 (left, still, right). With `harmless` set (the title
-   * screen's backdrop) things fall but nothing touches the player and nothing scores.
-   */
-  function step(dt, direction, harmless) {
-    let events = 0;
-    state.elapsed += dt;
-    state.level = Math.min(LEVEL.max, 1 + Math.floor(state.elapsed / LEVEL.seconds));
-
-    player.x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * dt));
-    if (player.invulnerable > 0) player.invulnerable = Math.max(0, player.invulnerable - dt);
-
-    state.blockTimer -= dt;
-    if (state.blockTimer <= 0) {
-      spawnBlock();
-      state.blockTimer += blockInterval();
-    }
-    state.coinTimer -= dt;
-    if (state.coinTimer <= 0) {
-      spawnCoin();
-      state.coinTimer += COIN.interval + random() * COIN.intervalJitter;
-    }
-
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
-      if (!item.active) continue;
-      item.y += item.speed * dt;
-      if (item.y > FIELD.groundY) {
-        item.active = false;
-        if (item.kind === KIND_BLOCK && !harmless) state.score += BLOCK.dodgePoints;
-        continue;
-      }
-      if (harmless || !overlaps(item, player)) continue;
-      if (item.kind === KIND_COIN) {
-        item.active = false;
-        state.score += COIN.points;
-        events |= EVENT_COIN;
-      } else if (player.invulnerable === 0) {
-        item.active = false;
-        state.lives -= 1;
-        player.invulnerable = PLAYER.invulnerable;
-        events |= EVENT_HIT;
-        if (state.lives === 0) {
-          events |= EVENT_OVER;
-          break;
-        }
-      }
-    }
-    return events;
-  }
-
-  reset();
-  return { state, reset, step };
 }

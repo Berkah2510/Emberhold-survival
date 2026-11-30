@@ -1,79 +1,108 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// paddle could move, keep clear of blocks, chase the lowest coin when that is safe), so the frame
-// is what a short game really looks like and the same seed always gives the same frame.
-import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_BLOCK } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// Staged screenshot scenes for ?shot=start|day|night|build.
+import { STEP } from './config.js';
+import { createRandom } from './random.js';
+import { createWorld, addYieldPop, updateWorldRespawns } from './world.js';
+import { createPlayer, updatePlayer } from './player.js';
+import { createInventory } from './inventory.js';
+import { createBuildState } from './build.js';
+import { createCreatures, updateCreatures } from './creatures.js';
+import { createGatherState, updateGatherAnim } from './gather.js';
+import { createHud, updateHud } from './hud.js';
+import { createTimeCycle, getTimeInfo, updateTimeCycle } from './timecycle.js';
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const END_LIMIT_SECONDS = 600;
-/**
- * How far ahead, in seconds, the autopilot checks each way it could move: the play scene's pilot
- * looks well ahead and keeps all its lives; the end scene's looks only a moment ahead, so it is
- * caught out once the blocks speed up, as a hurried player is.
- */
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
-const SAMPLE = 1 / 30;
-const DIRECTIONS = [0, -1, 1];
-/** Extra room, each side, it keeps between the paddle and a block. */
-const MARGIN = 10;
+export const SCREEN_TITLE = 'title';
+export const SCREEN_PLAY = 'play';
+export const SCREEN_OVER = 'over';
 
-/** Seconds until moving in `direction` (-1, 0, 1) runs the paddle into a block; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
-  const player = state.player;
-  for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!item.active || item.kind !== KIND_BLOCK) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) return t;
-    }
-  }
-  return Infinity;
+function baseState(seed) {
+  return {
+    world: createWorld(createRandom(seed ^ 0x9e3779b9)),
+    player: createPlayer(),
+    inv: createInventory(),
+    build: createBuildState(),
+    creatures: createCreatures(createRandom(seed ^ 0x85ebca6b)),
+    gather: createGatherState(),
+    hud: createHud(),
+    time: createTimeCycle(),
+  };
 }
 
-/** Of the safe ways to move, the one toward the lowest coin (or the centre); else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let coin = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (item.active && item.kind !== KIND_BLOCK && (coin === null || item.y > coin.y)) coin = item;
+function sim(s, seconds, script) {
+  const steps = Math.round(seconds / STEP);
+  for (let i = 0; i < steps; i++) {
+    const t = i * STEP;
+    if (script) script(s, i, t);
+    const ti = getTimeInfo(s.time);
+    updateTimeCycle(s.time, STEP);
+    updateWorldRespawns(s.world, STEP);
+    updatePlayer(s.player, s._mx || 0, s._my || 0, STEP, ti.isNight);
+    updateGatherAnim(s.gather, STEP);
+    updateCreatures(s.creatures, STEP, s.world, s.player, s.inv, getTimeInfo(s.time), null);
+    updateHud(s.hud, s.player, STEP);
   }
-  const target = coin === null ? FIELD.width / 2 : coin.x + coin.width / 2;
-  const centre = player.x + player.width / 2;
-  const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
-  let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
-    }
-  }
-  return best;
 }
 
-/**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
- */
-export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
-    return { screen: SCREEN_TITLE, best: 0 };
+export function stageShot(name, seed) {
+  const s = baseState(seed);
+
+  if (name === 'start') {
+    s.time.t = 0.35;
+    s.player.x = 640; s.player.y = 420;
+    sim(s, 0.5);
+    return { ...s, screen: SCREEN_TITLE, t: 0.5 };
   }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
+
+  if (name === 'day') {
+    s.time.t = 0.40;
+    s.inv.wood = 4; s.inv.stone = 2; s.inv.berries = 3; s.inv.hide = 1; s.inv.selected = 0;
+    s.world.built.push({ type: 'campfire', x: 760, y: 430 });
+    let tree = s.world.trees.find(t => t.alive && t.x > 350 && t.x < 600 && t.y > 220 && t.y < 420);
+    if (!tree) tree = s.world.trees.find(t => t.alive);
+    if (tree) { s.player.x = tree.x - 52; s.player.y = tree.y + 12; s.player.facing = 1; }
+    if (s.creatures.rabbits[0]) {
+      s.creatures.rabbits[0].x = (tree ? tree.x + 120 : 560);
+      s.creatures.rabbits[0].y = (tree ? tree.y + 40 : 360);
+    }
+    sim(s, 0.4);
+    s.player.swingT = 0.16;
+    s.player.swingCooldown = 0.3;
+    if (tree) addYieldPop(s.world, '+3 wood', tree.x, tree.y - 30);
+    s.inv.wood = 7;
+    sim(s, 0.08);
+    s.hud.hpGhost = s.player.hp;
+    s.hud.hungerGhost = s.player.hunger;
+    return { ...s, screen: SCREEN_PLAY, t: 1.0 };
   }
-  const over = world.state.lives === 0;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+
+  if (name === 'night') {
+    s.time.t = 0.82;
+    s.player.x = 640; s.player.y = 390; s.player.facing = -1;
+    s.inv.wood = 5; s.inv.stone = 3; s.inv.berries = 1; s.inv.hide = 0; s.inv.selected = 3;
+    s.player.hunger = 35; s.player.hp = 72;
+    s.hud.hpGhost = 84; s.hud.hungerGhost = 52;
+    s.world.built.push({ type: 'campfire', x: 640, y: 360 });
+    s.world.built.push({ type: 'torch', x: 585, y: 420 });
+    const wolf = { x: 830, y: 330, hp: 60, maxHp: 60, atkCooldown: 0.6, alive: true, hitFlash: 0 };
+    s.creatures.wolves.push(wolf);
+    s.creatures.wolfSpawnedTonight = true;
+    sim(s, 0.4);
+    wolf.x = 790; wolf.y = 340;
+    return { ...s, screen: SCREEN_PLAY, t: 1.0 };
+  }
+
+  if (name === 'build') {
+    s.time.t = 0.45;
+    s.player.x = 560; s.player.y = 360; s.player.facing = 1;
+    s.inv.wood = 12; s.inv.stone = 8; s.inv.berries = 4; s.inv.hide = 2; s.inv.selected = 4;
+    s.build.mode = true; s.build.typeIndex = 1;
+    s.build.ghostX = 660; s.build.ghostY = 360; s.build.ghostOk = true;
+    s.build._px = s.player.x; s.build._py = s.player.y;
+    s.world.built.push({ type: 'campfire', x: 500, y: 440 });
+    sim(s, 0.3);
+    s.hud.hpGhost = s.player.hp; s.hud.hungerGhost = s.player.hunger;
+    return { ...s, screen: SCREEN_PLAY, t: 1.0 };
+  }
+
+  s.time.t = 0.35;
+  return { ...s, screen: SCREEN_TITLE, t: 0.5 };
 }
