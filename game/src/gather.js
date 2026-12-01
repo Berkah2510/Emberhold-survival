@@ -1,76 +1,77 @@
-// Gathering: chop trees, mine rocks, pick berries.
-import { GATHER_CFG } from './config.js';
+// Gathering. Pressing E (or clicking a resource) swings at whatever living thing is nearest within
+// reach: trees lose health and drop wood, rocks drop stone, berry bushes drop berries. Every hit
+// pops a small number that rises off the resource; a resource that runs out goes dormant for a
+// while and then grows back. This file owns the numbers that pop and the particles a hit throws,
+// not the drawing of them.
+import { GATHER, RESOURCE } from './config.js';
+import { nearestResource } from './world.js';
 import { addItem } from './inventory.js';
-import { addYieldPop } from './world.js';
-
-function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
-function randInt(rng, a, b) { return a + Math.floor(rng() * (b - a + 1)); }
+import { addParticle } from './render.js';
 
 export function createGatherState() {
-  return { swingAnim: 0 };
+  return { pops: [], cooldown: 0, lastHit: null };
 }
 
-export function updateGatherAnim(gs, dt) {
-  if (gs.swingAnim > 0) gs.swingAnim -= dt;
+/** Queue a floating resource-gain label above the hit point. */
+function addPop(state, text, x, y, color) {
+  state.pops.push({ text, x, y, color, life: GATHER.popLife, maxLife: GATHER.popLife });
 }
 
-export function tryGather(world, player, inv, aimX, aimY, audio, rng) {
-  const px = player.x, py = player.y;
-  let best = null;
-  let bestD = GATHER_CFG.gatherRange;
+/** Strike the resource nearest the player within reach. Returns a small event or null. */
+export function tryGather(world, player, inventory, state) {
+  if (state.cooldown > 0) return null;
+  const found = nearestResource(world, player.x, player.y - 6, GATHER.range);
+  if (found === null) return null;
+  state.cooldown = GATHER.cooldown;
+  const node = found.node;
+  const info = RESOURCE[found.kind];
+  node.hp -= 1;
+  node.shake = 1;
 
-  for (const t of world.trees) {
-    if (!t.alive) continue;
-    const d = dist({ x: px, y: py }, t);
-    if (d < bestD) { bestD = d; best = { type: 'tree', obj: t }; }
-  }
-  for (const r of world.rocks) {
-    if (!r.alive) continue;
-    const d = dist({ x: px, y: py }, r);
-    if (d < bestD) { bestD = d; best = { type: 'rock', obj: r }; }
-  }
-  for (const b of world.bushes) {
-    if (!b.alive) continue;
-    const d = dist({ x: px, y: py }, b);
-    if (d < bestD) { bestD = d; best = { type: 'bush', obj: b }; }
-  }
-  if (!best) return false;
+  const popX = node.x;
+  const popY = node.y - (found.kind === 'tree' ? 128 : found.kind === 'rock' ? 40 : 34);
 
-  if (best.type === 'tree') {
-    const t = best.obj;
-    t.hp -= 1;
-    if (audio) audio.chop();
-    if (t.hp <= 0) {
-      t.alive = false;
-      t.respawn = GATHER_CFG.respawnTree;
-      const amt = randInt(rng, GATHER_CFG.treeYieldWood[0], GATHER_CFG.treeYieldWood[1]);
-      addItem(inv, 'wood', amt);
-      addYieldPop(world, `+${amt} wood`, t.x, t.y - 30);
+  if (found.kind === 'bush') {
+    node.berries -= 1;
+    if (node.berries <= 0) {
+      node.alive = false;
+      node.respawn = GATHER.bushRespawn;
     }
-    return true;
+  } else if (node.hp <= 0) {
+    node.alive = false;
+    node.respawn = found.kind === 'tree' ? GATHER.treeRespawn : GATHER.rockRespawn;
   }
-  if (best.type === 'rock') {
-    const r = best.obj;
-    r.hp -= 1;
-    if (audio) audio.mine();
-    if (r.hp <= 0) {
-      r.alive = false;
-      r.respawn = GATHER_CFG.respawnRock;
-      const amt = randInt(rng, GATHER_CFG.rockYieldStone[0], GATHER_CFG.rockYieldStone[1]);
-      addItem(inv, 'stone', amt);
-      addYieldPop(world, `+${amt} stone`, r.x, r.y - 30);
-    }
-    return true;
+
+  const amount = found.kind === 'tree' ? GATHER.treeYield : found.kind === 'rock' ? GATHER.rockYield : GATHER.berryYield;
+  const item = info.item;
+  addItem(inventory, item, amount);
+  addPop(state, `+${amount} ${info.label}`, popX, popY, info.color);
+  state.lastHit = found.kind;
+
+  const color = found.kind === 'tree' ? '#6f9c4d' : found.kind === 'rock' ? '#c3ccd6' : '#e85d77';
+  for (let i = 0; i < 7; i += 1) {
+    addParticle(world, {
+      kind: 'chip',
+      x: popX,
+      y: popY + 8,
+      vx: (world.random() - 0.5) * 130,
+      vy: -world.random() * 120 - 30,
+      life: 0.6,
+      maxLife: 0.6,
+      color,
+      size: 2 + world.random() * 2.5,
+      gravity: 320,
+    });
   }
-  if (best.type === 'bush') {
-    const b = best.obj;
-    b.alive = false;
-    b.respawn = GATHER_CFG.respawnBush;
-    const amt = randInt(rng, GATHER_CFG.bushYieldBerries[0], GATHER_CFG.bushYieldBerries[1]);
-    addItem(inv, 'berries', amt);
-    if (audio) audio.pick();
-    addYieldPop(world, `+${amt} berry`, b.x, b.y - 20);
-    return true;
+  return { kind: found.kind, item, amount, x: popX, y: popY };
+}
+
+export function updateGather(state, dt) {
+  if (state.cooldown > 0) state.cooldown = Math.max(0, state.cooldown - dt);
+  for (let i = state.pops.length - 1; i >= 0; i -= 1) {
+    const pop = state.pops[i];
+    pop.life -= dt;
+    pop.y -= dt * 46;
+    if (pop.life <= 0) state.pops.splice(i, 1);
   }
-  return false;
 }

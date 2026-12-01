@@ -1,90 +1,115 @@
-// Keyboard + mouse with buffered edges; pause (P).
-export const ACTION_PAUSE = 1;
-export const ACTION_INTERACT = 2;
-export const ACTION_CLICK = 4;
-export const ACTION_CRAFT_TOGGLE = 8;
+// Keyboard and pointer input, buffered. Held keys steer and aim; one-shot presses (E, the number
+// keys, the build key, pause, confirm) are queued as bit flags that the loop takes once per frame,
+// so a press between two frames is never lost and never counted twice. The pointer's position is
+// kept in the fixed 1280x720 playfield's coordinates, so aiming does not depend on the window size.
+export const ACTION_CONFIRM = 1;
+export const ACTION_PAUSE = 2;
+export const ACTION_GATHER = 4;
+export const ACTION_ATTACK = 8;
+export const ACTION_BUILD = 16;
+export const ACTION_CRAFT = 32;
+export const ACTION_EAT = 64;
+export const ACTION_SLOT_1 = 128;
+export const ACTION_SLOT_2 = 256;
+export const ACTION_SLOT_3 = 512;
+export const ACTION_SLOT_4 = 1024;
+export const ACTION_SLOT_5 = 2048;
+export const ACTION_BUILD_1 = 4096;
+export const ACTION_BUILD_2 = 8192;
+export const ACTION_BUILD_3 = 16384;
 
-const KEYS_LEFT = new Set(['ArrowLeft', 'KeyA']);
-const KEYS_RIGHT = new Set(['ArrowRight', 'KeyD']);
-const KEYS_UP = new Set(['ArrowUp', 'KeyW']);
-const KEYS_DOWN = new Set(['ArrowDown', 'KeyS']);
+const UP = new Set(['ArrowUp', 'KeyW']);
+const DOWN = new Set(['ArrowDown', 'KeyS']);
+const LEFT = new Set(['ArrowLeft', 'KeyA']);
+const RIGHT = new Set(['ArrowRight', 'KeyD']);
+const SLOT_KEYS = {
+  Digit1: ACTION_SLOT_1,
+  Digit2: ACTION_SLOT_2,
+  Digit3: ACTION_SLOT_3,
+  Digit4: ACTION_SLOT_4,
+  Digit5: ACTION_SLOT_5,
+};
+const BUILD_KEYS = {
+  KeyB: ACTION_BUILD,
+  Digit7: ACTION_BUILD_1,
+  Digit8: ACTION_BUILD_2,
+  Digit9: ACTION_BUILD_3,
+};
 
 export function createInput(canvas) {
-  const state = {
-    left: false, right: false, up: false, down: false,
-    actions: 0,
-    mouseX: 640, mouseY: 360,
-    mouseDown: false,
-    mouseClicked: false,
-    eatPressed: false,
-    buildModeToggle: false,
-    craftCycle: 0,
-    selectSlot: -1,
+  const keys = { up: false, down: false, left: false, right: false };
+  let actions = 0;
+  const pointer = { x: 640, y: 360, down: false };
+
+  const setKey = (code, pressed, event) => {
+    if (UP.has(code)) keys.up = pressed;
+    else if (DOWN.has(code)) keys.down = pressed;
+    else if (LEFT.has(code)) keys.left = pressed;
+    else if (RIGHT.has(code)) keys.right = pressed;
+    else if (pressed && !event.repeat) {
+      if (code === 'Space' || code === 'Enter') actions |= ACTION_CONFIRM;
+      else if (code === 'KeyP' || code === 'Escape') actions |= ACTION_PAUSE;
+      else if (code === 'KeyE') actions |= ACTION_GATHER;
+      else if (code === 'KeyF') actions |= ACTION_ATTACK;
+      else if (code === 'KeyQ') actions |= ACTION_CRAFT;
+      else if (code === 'KeyR') actions |= ACTION_EAT;
+      else if (SLOT_KEYS[code]) actions |= SLOT_KEYS[code];
+      else if (BUILD_KEYS[code]) actions |= BUILD_KEYS[code];
+      else if (code === 'Tab') actions |= ACTION_CRAFT;
+      else return;
+    } else return;
+    event.preventDefault();
   };
 
-  window.addEventListener('keydown', (e) => {
-    if (KEYS_LEFT.has(e.code)) { state.left = true; e.preventDefault(); return; }
-    if (KEYS_RIGHT.has(e.code)) { state.right = true; e.preventDefault(); return; }
-    if (KEYS_UP.has(e.code)) { state.up = true; e.preventDefault(); return; }
-    if (KEYS_DOWN.has(e.code)) { state.down = true; e.preventDefault(); return; }
-    if (e.code === 'KeyP' && !e.repeat) { state.actions |= ACTION_PAUSE; e.preventDefault(); return; }
-    if (e.code === 'KeyE' && !e.repeat) { state.actions |= ACTION_INTERACT; e.preventDefault(); return; }
-    if (e.code === 'KeyF' && !e.repeat) { state.eatPressed = true; e.preventDefault(); return; }
-    if ((e.code === 'KeyB' || e.code === 'KeyC') && !e.repeat) { state.buildModeToggle = true; state.actions |= ACTION_CRAFT_TOGGLE; e.preventDefault(); return; }
-    if (e.code === 'KeyQ' && !e.repeat) { state.craftCycle = -1; e.preventDefault(); return; }
-    if (e.code === 'KeyR' && !e.repeat) { state.craftCycle = 1; e.preventDefault(); return; }
-    if (e.code >= 'Digit1' && e.code <= 'Digit5' && !e.repeat) {
-      state.selectSlot = parseInt(e.code.slice(5), 10) - 1;
-      e.preventDefault();
-    }
-  });
-
-  window.addEventListener('keyup', (e) => {
-    if (KEYS_LEFT.has(e.code)) state.left = false;
-    if (KEYS_RIGHT.has(e.code)) state.right = false;
-    if (KEYS_UP.has(e.code)) state.up = false;
-    if (KEYS_DOWN.has(e.code)) state.down = false;
-  });
-
+  window.addEventListener('keydown', (event) => setKey(event.code, true, event));
+  window.addEventListener('keyup', (event) => setKey(event.code, false, event));
   window.addEventListener('blur', () => {
-    state.left = state.right = state.up = state.down = false;
-    state.mouseDown = false;
+    keys.up = false;
+    keys.down = false;
+    keys.left = false;
+    keys.right = false;
+    pointer.down = false;
   });
 
-  function updateMouse(e) {
+  const toField = (event) => {
     const rect = canvas.getBoundingClientRect();
-    const sx = 1280 / rect.width;
-    const sy = 720 / rect.height;
-    state.mouseX = (e.clientX - rect.left) * sx;
-    state.mouseY = (e.clientY - rect.top) * sy;
-  }
+    const scale = Math.min(rect.width / 1280, rect.height / 720);
+    const offsetX = (rect.width - 1280 * scale) / 2;
+    const offsetY = (rect.height - 720 * scale) / 2;
+    pointer.x = (event.clientX - rect.left - offsetX) / scale;
+    pointer.y = (event.clientY - rect.top - offsetY) / scale;
+  };
 
-  canvas.addEventListener('mousemove', updateMouse);
-  canvas.addEventListener('mousedown', (e) => {
-    updateMouse(e);
-    state.mouseDown = true;
-    state.mouseClicked = true;
-    state.actions |= ACTION_CLICK;
+  canvas.addEventListener('pointermove', toField);
+  canvas.addEventListener('pointerdown', (event) => {
+    toField(event);
+    pointer.down = true;
+    actions |= ACTION_ATTACK; // click/tap is also the primary action
+    event.preventDefault();
   });
-  window.addEventListener('mouseup', () => { state.mouseDown = false; });
+  canvas.addEventListener('pointerup', () => {
+    pointer.down = false;
+  });
+  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
 
   return {
-    state,
-    takeActions() {
-      const a = state.actions;
-      state.actions = 0;
-      const eat = state.eatPressed; state.eatPressed = false;
-      const toggleBuild = state.buildModeToggle; state.buildModeToggle = false;
-      const cycle = state.craftCycle; state.craftCycle = 0;
-      const slot = state.selectSlot; state.selectSlot = -1;
-      const clicked = state.mouseClicked; state.mouseClicked = false;
-      return { actions: a, eat, toggleBuild, cycle, slot, clicked };
+    /** -1, 0 or 1 for each axis, so diagonals are not faster than straight lines. */
+    move() {
+      const mx = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+      const my = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
+      if (mx !== 0 && my !== 0) {
+        const k = Math.SQRT1_2;
+        return { x: mx * k, y: my * k };
+      }
+      return { x: mx, y: my };
     },
-    dir() {
-      return {
-        x: (state.right ? 1 : 0) - (state.left ? 1 : 0),
-        y: (state.down ? 1 : 0) - (state.up ? 1 : 0),
-      };
+    pointer() {
+      return pointer;
+    },
+    takeActions() {
+      const taken = actions;
+      actions = 0;
+      return taken;
     },
   };
 }

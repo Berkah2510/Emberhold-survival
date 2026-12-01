@@ -2,6 +2,8 @@
 // couple of oscillators and a gain envelope: a low thunk for chopping, a bright pluck for berries,
 // a soft gravelly growl for wolves, a munch for eating, a rising sting at nightfall and a gentle
 // crackle that loops under the fire. Nothing is sampled; nothing is fetched.
+const MASTER_VOLUME = 0.35;
+
 export function createAudio() {
   let ctx = null;
   let master = null;
@@ -15,7 +17,7 @@ export function createAudio() {
     if (!Ctor) return null;
     ctx = new Ctor();
     master = ctx.createGain();
-    master.gain.value = 0.35;
+    master.gain.value = MASTER_VOLUME;
     master.connect(ctx.destination);
     return ctx;
   }
@@ -62,7 +64,7 @@ export function createAudio() {
 
   function startFire() {
     if (ctx === null || fireSource !== null) return;
-    const length = ctx.sampleRate * 2;
+    const length = Math.floor(ctx.sampleRate * 2);
     const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
     const data = buffer.getChannelData(0);
     let last = 0;
@@ -75,7 +77,7 @@ export function createAudio() {
     fireSource.buffer = buffer;
     fireSource.loop = true;
     fireGain = ctx.createGain();
-    fireGain.gain.value = 0.0;
+    fireGain.gain.value = 0;
     fireSource.connect(fireGain);
     fireGain.connect(master);
     fireSource.start();
@@ -91,7 +93,7 @@ export function createAudio() {
     },
     toggleMute() {
       muted = !muted;
-      if (master !== null) master.gain.value = muted ? 0 : 0.35;
+      if (master !== null) master.gain.value = muted ? 0 : MASTER_VOLUME;
       return muted;
     },
     chop() {

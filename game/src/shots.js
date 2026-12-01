@@ -1,108 +1,273 @@
-// Staged screenshot scenes for ?shot=start|day|night|build.
-import { STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, addYieldPop, updateWorldRespawns } from './world.js';
-import { createPlayer, updatePlayer } from './player.js';
-import { createInventory } from './inventory.js';
-import { createBuildState } from './build.js';
-import { createCreatures, updateCreatures } from './creatures.js';
-import { createGatherState, updateGatherAnim } from './gather.js';
-import { createHud, updateHud } from './hud.js';
-import { createTimeCycle, getTimeInfo, updateTimeCycle } from './timecycle.js';
+// The staged screenshot scenes behind ?shot=start|day|night|build. Each one sets up a fresh seeded
+// game, plays the real simulation forward for a fixed number of 1/60 s steps with a scripted
+// controller, and then hands the game back to be painted twice. Nothing here fakes a picture: the
+// HUD, the world, the light and the creatures are all whatever the same code would show a player.
+import { FIELD, PLAYER, GATHER, TIME } from './config.js';
+import { SCREEN_TITLE, SCREEN_PLAY } from './hud.js';
+import { spawnRabbits, spawnWolf } from './creatures.js';
+import { buildAt } from './world.js';
+import { selectSlot } from './inventory.js';
+import { updateBuild } from './build.js';
+import { startSwing } from './player.js';
+import { tryGather } from './gather.js';
+import { isNight } from './timecycle.js';
+import { lightSources } from './build.js';
+import { drawSurvivor } from './render.js';
 
-export const SCREEN_TITLE = 'title';
-export const SCREEN_PLAY = 'play';
-export const SCREEN_OVER = 'over';
+const fakeInput = {
+  move() {
+    return { x: 0, y: 0 };
+  },
+  pointer() {
+    return { x: 640, y: 300, down: false };
+  },
+};
 
-function baseState(seed) {
-  return {
-    world: createWorld(createRandom(seed ^ 0x9e3779b9)),
-    player: createPlayer(),
-    inv: createInventory(),
-    build: createBuildState(),
-    creatures: createCreatures(createRandom(seed ^ 0x85ebca6b)),
-    gather: createGatherState(),
-    hud: createHud(),
-    time: createTimeCycle(),
-  };
+/** Step the real simulation forward for a fixed duration at 60 FPS. */
+function advance(game, step, seconds) {
+  const count = Math.max(1, Math.round(seconds * 60));
+  for (let i = 0; i < count; i += 1) step(game, 1 / 60, fakeInput);
 }
 
-function sim(s, seconds, script) {
-  const steps = Math.round(seconds / STEP);
-  for (let i = 0; i < steps; i++) {
-    const t = i * STEP;
-    if (script) script(s, i, t);
-    const ti = getTimeInfo(s.time);
-    updateTimeCycle(s.time, STEP);
-    updateWorldRespawns(s.world, STEP);
-    updatePlayer(s.player, s._mx || 0, s._my || 0, STEP, ti.isNight);
-    updateGatherAnim(s.gather, STEP);
-    updateCreatures(s.creatures, STEP, s.world, s.player, s.inv, getTimeInfo(s.time), null);
-    updateHud(s.hud, s.player, STEP);
-  }
-}
-
-export function stageShot(name, seed) {
-  const s = baseState(seed);
-
-  if (name === 'start') {
-    s.time.t = 0.35;
-    s.player.x = 640; s.player.y = 420;
-    sim(s, 0.5);
-    return { ...s, screen: SCREEN_TITLE, t: 0.5 };
-  }
-
-  if (name === 'day') {
-    s.time.t = 0.40;
-    s.inv.wood = 4; s.inv.stone = 2; s.inv.berries = 3; s.inv.hide = 1; s.inv.selected = 0;
-    s.world.built.push({ type: 'campfire', x: 760, y: 430 });
-    let tree = s.world.trees.find(t => t.alive && t.x > 350 && t.x < 600 && t.y > 220 && t.y < 420);
-    if (!tree) tree = s.world.trees.find(t => t.alive);
-    if (tree) { s.player.x = tree.x - 52; s.player.y = tree.y + 12; s.player.facing = 1; }
-    if (s.creatures.rabbits[0]) {
-      s.creatures.rabbits[0].x = (tree ? tree.x + 120 : 560);
-      s.creatures.rabbits[0].y = (tree ? tree.y + 40 : 360);
+function findTreeNear(world, x, y) {
+  let best = null;
+  let bestD = Infinity;
+  for (let i = 0; i < world.trees.length; i += 1) {
+    const t = world.trees[i];
+    if (!t.alive) continue;
+    const d = Math.hypot(t.x - x, t.y - y);
+    if (d < bestD) {
+      bestD = d;
+      best = t;
     }
-    sim(s, 0.4);
-    s.player.swingT = 0.16;
-    s.player.swingCooldown = 0.3;
-    if (tree) addYieldPop(s.world, '+3 wood', tree.x, tree.y - 30);
-    s.inv.wood = 7;
-    sim(s, 0.08);
-    s.hud.hpGhost = s.player.hp;
-    s.hud.hungerGhost = s.player.hunger;
-    return { ...s, screen: SCREEN_PLAY, t: 1.0 };
+  }
+  return best;
+}
+
+function stock(inventory, values) {
+  for (const key of Object.keys(values)) inventory.counts[key] = values[key];
+}
+
+function clearThreats(state) {
+  state.creatures.wolves.length = 0;
+  state.creatures.nightSpawned = false;
+  state.creatures.spawnTimer = 0;
+}
+
+function freshPlay(game) {
+  const { state, world } = game;
+  state.screen = SCREEN_PLAY;
+  state.time = 0;
+  state.elapsed = 0;
+  state.overReason = 'killed';
+  state.cycle.t = TIME.startT;
+  state.cycle.day = 1;
+  state.cycle.phase = 'day';
+  state.cycle.light = 1;
+  state.player.health = PLAYER.maxHealth;
+  state.player.hunger = PLAYER.maxHunger;
+  state.player.x = PLAYER.startX;
+  state.player.y = PLAYER.startY;
+  state.player.swing = 0;
+  state.player.swingCooldown = 0;
+  state.player.invuln = 0;
+  state.player.hurtFlash = 0;
+  state.healthGhost = 1;
+  state.hungerGhost = 1;
+  state.build = { placing: null, ghost: null, message: '', messageLife: 0, menuOpen: false, hoverRecipe: -1 };
+  state.gather.pops.length = 0;
+  state.gather.cooldown = 0;
+  world.built.length = 0;
+  world.loot.length = 0;
+  world.particles.length = 0;
+  spawnRabbits(world, state.creatures);
+  clearThreats(state);
+  stock(state.inventory, { wood: 3, stone: 1, berries: 3, hide: 0, torch: 1 });
+  selectSlot(state.inventory, 0);
+}
+
+function sceneStart(game) {
+  const { state } = game;
+  state.screen = SCREEN_TITLE;
+  state.best = 4;
+  state.time = 1.2;
+  state.cycle.t = 0.34;
+  state.cycle.day = 3;
+  state.cycle.phase = 'day';
+  state.cycle.light = 1;
+}
+
+function sceneDay(game, step) {
+  const { state, world } = game;
+  freshPlay(game);
+  state.cycle.t = 0.3;
+  state.cycle.day = 2;
+  state.cycle.phase = 'day';
+  state.cycle.light = 1;
+
+  const tree = findTreeNear(world, 760, 470) ?? findTreeNear(world, 640, 470);
+  state.player.x = tree.x - 58;
+  state.player.y = tree.y + 10;
+  state.player.facing = Math.atan2(tree.y - state.player.y, tree.x - state.player.x);
+
+  buildAt(world, 'campfire', Math.max(FIELD.bounds.minX + 60, tree.x - 168), Math.min(FIELD.bounds.maxY - 20, tree.y + 34));
+  buildAt(world, 'torchpost', Math.max(FIELD.bounds.minX + 40, tree.x - 250), Math.min(FIELD.bounds.maxY - 10, tree.y - 60));
+
+  stock(state.inventory, { wood: 7, stone: 5, berries: 4, hide: 2, torch: 1 });
+  selectSlot(state.inventory, 0);
+  state.player.hunger = 72;
+  state.player.health = 86;
+  state.hungerGhost = 0.82;
+  state.healthGhost = 0.9;
+
+  advance(game, step, 0.5);
+
+  state.player.facing = Math.atan2(tree.y - state.player.y, tree.x - state.player.x);
+  startSwing(state.player);
+  tryGather(world, state.player, state.inventory, state.gather);
+  advance(game, step, GATHER.cooldown + 0.06);
+  state.player.facing = Math.atan2(tree.y - state.player.y, tree.x - state.player.x);
+  startSwing(state.player);
+  tryGather(world, state.player, state.inventory, state.gather);
+  advance(game, step, 0.12);
+
+  state.player.facing = Math.atan2(tree.y - state.player.y, tree.x - state.player.x);
+  state.player.swing = PLAYER.swingSeconds * 0.45;
+  state.player.swingCooldown = 0.2;
+  state.player.moving = false;
+
+  for (let i = 0; i < state.creatures.rabbits.length; i += 1) {
+    const r = state.creatures.rabbits[i];
+    r.x = state.player.x + 170 + i * 60;
+    r.y = state.player.y + 60 - i * 40;
+    r.moving = false;
+    r.hop = 0.6 + i;
   }
 
-  if (name === 'night') {
-    s.time.t = 0.82;
-    s.player.x = 640; s.player.y = 390; s.player.facing = -1;
-    s.inv.wood = 5; s.inv.stone = 3; s.inv.berries = 1; s.inv.hide = 0; s.inv.selected = 3;
-    s.player.hunger = 35; s.player.hp = 72;
-    s.hud.hpGhost = 84; s.hud.hungerGhost = 52;
-    s.world.built.push({ type: 'campfire', x: 640, y: 360 });
-    s.world.built.push({ type: 'torch', x: 585, y: 420 });
-    const wolf = { x: 830, y: 330, hp: 60, maxHp: 60, atkCooldown: 0.6, alive: true, hitFlash: 0 };
-    s.creatures.wolves.push(wolf);
-    s.creatures.wolfSpawnedTonight = true;
-    sim(s, 0.4);
-    wolf.x = 790; wolf.y = 340;
-    return { ...s, screen: SCREEN_PLAY, t: 1.0 };
+  state.hint = 'E chop the tree  -  +2 Wood each hit';
+  state.hintTimer = 3;
+  state.healthGhost = Math.max(state.healthGhost, state.player.health / PLAYER.maxHealth);
+  state.hungerGhost = Math.max(state.hungerGhost, state.player.hunger / PLAYER.maxHunger);
+}
+
+function sceneNight(game, step) {
+  const { state, world } = game;
+  freshPlay(game);
+  state.cycle.t = 0.8;
+  state.cycle.day = 3;
+  state.cycle.phase = 'night';
+  state.cycle.light = 0.2;
+
+  const campX = world.campSite.x;
+  const campY = world.campSite.y;
+  buildAt(world, 'campfire', campX, campY);
+  buildAt(world, 'torchpost', campX + 150, campY - 40);
+
+  state.player.x = campX - 46;
+  state.player.y = campY + 34;
+  state.player.facing = Math.PI * 0.12;
+  state.player.torchOut = true;
+  state.player.hunger = 38;
+  state.player.health = 64;
+  state.player.hurtFlash = 0;
+
+  stock(state.inventory, { wood: 6, stone: 3, berries: 2, hide: 1, torch: 1 });
+  selectSlot(state.inventory, 2);
+
+  clearThreats(state);
+  state.creatures.nightSpawned = true;
+  const wolf = spawnWolf(world, state.creatures, state.player);
+  if (wolf) {
+    wolf.x = campX + 250;
+    wolf.y = campY + 40;
+    wolf.facing = Math.atan2(state.player.y - wolf.y, state.player.x - wolf.x);
+    wolf.hp = wolf.maxHp;
+  }
+  const far = spawnWolf(world, state.creatures, state.player);
+  if (far) {
+    far.x = campX + 360;
+    far.y = campY - 130;
+    far.hp = far.maxHp;
   }
 
-  if (name === 'build') {
-    s.time.t = 0.45;
-    s.player.x = 560; s.player.y = 360; s.player.facing = 1;
-    s.inv.wood = 12; s.inv.stone = 8; s.inv.berries = 4; s.inv.hide = 2; s.inv.selected = 4;
-    s.build.mode = true; s.build.typeIndex = 1;
-    s.build.ghostX = 660; s.build.ghostY = 360; s.build.ghostOk = true;
-    s.build._px = s.player.x; s.build._py = s.player.y;
-    s.world.built.push({ type: 'campfire', x: 500, y: 440 });
-    sim(s, 0.3);
-    s.hud.hpGhost = s.player.hp; s.hud.hungerGhost = s.player.hunger;
-    return { ...s, screen: SCREEN_PLAY, t: 1.0 };
-  }
+  advance(game, step, 0.9);
 
-  s.time.t = 0.35;
-  return { ...s, screen: SCREEN_TITLE, t: 0.5 };
+  state.creatures.wolves.length = 0;
+  state.creatures.nightSpawned = true;
+  const near = spawnWolf(world, state.creatures, state.player);
+  if (near) {
+    near.x = campX + 168;
+    near.y = campY + 42;
+    near.facing = Math.atan2(state.player.y - near.y, state.player.x - near.x);
+    near.hp = near.maxHp;
+    near.gait = 1.2;
+  }
+  const behind = spawnWolf(world, state.creatures, state.player);
+  if (behind) {
+    behind.x = campX + 312;
+    behind.y = campY - 128;
+    behind.facing = Math.atan2(state.player.y - behind.y, state.player.x - behind.x);
+    behind.hp = behind.maxHp;
+  }
+  state.player.x = campX - 40;
+  state.player.y = campY + 30;
+  state.player.facing = Math.atan2(near ? near.y - state.player.y : 0, near ? near.x - state.player.x : 1);
+  state.player.torchOut = true;
+  state.player.hunger = 37;
+  state.player.health = 63;
+  state.healthGhost = 0.76;
+  state.hungerGhost = 0.5;
+  state.hint = 'Night - stay in the firelight';
+  state.hintTimer = 3;
+}
+
+function sceneBuild(game, step) {
+  const { state, world } = game;
+  freshPlay(game);
+  state.cycle.t = 0.33;
+  state.cycle.day = 2;
+  state.cycle.phase = 'day';
+  state.cycle.light = 1;
+
+  state.player.x = world.campSite.x - 60;
+  state.player.y = world.campSite.y + 120;
+  state.player.facing = 0;
+  buildAt(world, 'campfire', world.campSite.x + 60, world.campSite.y - 40);
+  buildAt(world, 'wall', world.campSite.x - 150, world.campSite.y + 96);
+  buildAt(world, 'wall', world.campSite.x - 100, world.campSite.y + 88);
+  stock(state.inventory, { wood: 9, stone: 7, berries: 3, hide: 1, torch: 1 });
+  selectSlot(state.inventory, 0);
+  state.player.hunger = 66;
+  state.player.health = 88;
+
+  advance(game, step, 0.4);
+
+  state.player.x = world.campSite.x - 60;
+  state.player.y = world.campSite.y + 120;
+  state.player.facing = 0;
+  state.build.placing = 'wall';
+  state.build.hoverRecipe = 1;
+  updateBuild(state.build, world, state.player, state.inventory, 0);
+  state.build.menuOpen = true;
+  state.build.placing = 'wall';
+  state.build.hoverRecipe = 1;
+  state.hint = 'Wall: 4 wood - click the meadow to place it';
+  state.hintTimer = 3;
+  state.healthGhost = 0.92;
+  state.hungerGhost = 0.78;
+}
+
+function refreshLights(game) {
+  const { state, world } = game;
+  state.lights = lightSources(world, state.player, state.time, isNight(state.cycle));
+}
+
+export function stageShot(name, game, step) {
+  const scenes = { start: sceneStart, day: sceneDay, night: sceneNight, build: sceneBuild };
+  const run = scenes[name] ?? sceneStart;
+  run(game, step);
+  refreshLights(game);
+  game.state.screen = name === 'start' ? SCREEN_TITLE : SCREEN_PLAY;
+  game.state.drawSurvivor = drawSurvivor;
+  return game.state;
 }
