@@ -8,8 +8,8 @@ threat that grows after sundown.
 Play it on make.fun: https://make.fun/bounty/best-survival-game-20261130-2200
 
 ![make.fun bounty](https://make.fun/badge/best-survival-game-20261130-2200.svg)
-![rank](https://make.fun/badge/best-survival-game-20261130-2200/Berkah2510/Bebas/rank.svg)
-![reward](https://make.fun/badge/best-survival-game-20261130-2200/Berkah2510/Bebas/reward.svg)
+![rank](https://make.fun/badge/best-survival-game-20261130-2200/Berkah2510/Emberhold-survival/rank.svg)
+![reward](https://make.fun/badge/best-survival-game-20261130-2200/Berkah2510/Emberhold-survival/reward.svg)
 
 Built for make.fun's "Make the best survival game" bounty. Plain ES modules,
 no build step: serve `game/` with any static HTTP server and open
